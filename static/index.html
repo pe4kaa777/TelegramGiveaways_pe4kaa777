@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Ваши призы</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+  </head>
+  <body>
+    <main class="container">
+      <header>
+        <h1>Ваши призы</h1>
+        <button id="admin-toggle" class="quiet" type="button" aria-label="Вход администратора">⚙</button>
+      </header>
+      <p id="message" role="status">Загружаем ваши призы…</p>
+      <section id="prizes" aria-live="polite"></section>
+
+      <section id="admin" class="panel hidden">
+        <h2>Панель администратора</h2>
+        <label>Пароль администратора
+          <input id="admin-password" type="password" autocomplete="current-password">
+        </label>
+        <form id="prize-form">
+          <label>Назначить по
+            <select id="identifier-type">
+              <option value="id">Telegram ID</option>
+              <option value="username">Тег (@username)</option>
+            </select>
+          </label>
+          <label>ID или тег победителя
+            <input id="identifier" required maxlength="100" placeholder="Например: 123456789 или @winner">
+          </label>
+          <label>Ссылка на приз
+            <input id="voucher-url" type="url" required placeholder="https://…">
+          </label>
+          <label>Получить до
+            <input id="expires-at" type="datetime-local" required>
+          </label>
+          <button type="submit">Назначить приз</button>
+        </form>
+        <h3>Назначенные призы</h3>
+        <div id="admin-prizes"></div>
+      </section>
+    </main>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
