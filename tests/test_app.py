@@ -4,7 +4,9 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from urllib.parse import urlencode
+from unittest.mock import AsyncMock
 
 import app
 
@@ -62,6 +64,11 @@ class PrizeBotTests(unittest.TestCase):
                 connection.execute("SELECT telegram_id FROM prizes").fetchone()[0],
                 "12345",
             )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT first_delivered_at FROM prizes"
+                ).fetchone()[0]
+            )
 
         with app.db_connection() as connection:
             connection.execute(
@@ -78,6 +85,63 @@ class PrizeBotTests(unittest.TestCase):
         with self.assertRaises(app.HTTPException) as error:
             app.validate_init_data(data)
         self.assertEqual(error.exception.status_code, 401)
+
+    def test_start_replies_with_winner_link_in_bot_chat(self):
+        expiration = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        with app.db_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO prizes (telegram_id, voucher_url, expires_at, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                ("12345", "https://example.test/voucher", expiration, app.utc_now().isoformat()),
+            )
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_message=message,
+        )
+
+        import asyncio
+
+        asyncio.run(app.handle_start(update, SimpleNamespace()))
+
+        message.reply_text.assert_awaited_once()
+        kwargs = message.reply_text.await_args.kwargs
+        self.assertEqual(
+            kwargs["reply_markup"].inline_keyboard[0][0].url,
+            "https://example.test/voucher",
+        )
+        with app.db_connection() as connection:
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT first_delivered_at FROM prizes"
+                ).fetchone()[0]
+            )
+
+    def test_start_does_not_send_expired_voucher(self):
+        expiration = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        with app.db_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO prizes (telegram_id, voucher_url, expires_at, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                ("12345", "https://example.test/expired", expiration, app.utc_now().isoformat()),
+            )
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_message=message,
+        )
+
+        import asyncio
+
+        asyncio.run(app.handle_start(update, SimpleNamespace()))
+
+        message.reply_text.assert_awaited_once_with(
+            "Срок получения вашего приза истёк."
+        )
 
 
 if __name__ == "__main__":

@@ -189,11 +189,6 @@ def user_prizes(user: dict) -> list:
         for row in rows:
             expiration = datetime.fromisoformat(row["expires_at"])
             available = now < expiration
-            if available and row["first_delivered_at"] is None:
-                connection.execute(
-                    "UPDATE prizes SET first_delivered_at = ? WHERE id = ?",
-                    (now.isoformat(), row["id"]),
-                )
             result.append(
                 {
                     "id": row["id"],
@@ -203,6 +198,91 @@ def user_prizes(user: dict) -> list:
                 }
             )
         return result
+
+
+def mark_prize_delivered(prize_id: int) -> None:
+    with db_connection() as connection:
+        connection.execute(
+            """
+            UPDATE prizes SET first_delivered_at = ?
+            WHERE id = ? AND first_delivered_at IS NULL
+            """,
+            (utc_now().isoformat(), prize_id),
+        )
+
+
+async def handle_start(update, context) -> None:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    telegram_user = update.effective_user
+    username = telegram_user.username
+    prizes = user_prizes(
+        {
+            "id": str(telegram_user.id),
+            "username": username.lower() if username else None,
+        }
+    )
+    available = [prize for prize in prizes if prize["status"] == "available"]
+    expired_count = len(prizes) - len(available)
+
+    if not available:
+        if expired_count:
+            await update.effective_message.reply_text(
+                "Срок получения вашего приза истёк."
+            )
+        else:
+            await update.effective_message.reply_text(
+                "Для вашего аккаунта пока не найдено призов. "
+                "Если вы победитель, попросите организатора проверить ваш Telegram ID или тег."
+            )
+        return
+
+    for prize in available:
+        expiration = datetime.fromisoformat(prize["expires_at"]).astimezone(
+            timezone.utc
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Забрать приз", url=prize["voucher_url"]
+                    )
+                ]
+            ]
+        )
+        await update.effective_message.reply_text(
+            "Поздравляем! Ваш приз доступен до "
+            f"{expiration.strftime('%d.%m.%Y %H:%M UTC')}.",
+            reply_markup=keyboard,
+        )
+        mark_prize_delivered(prize["id"])
+
+    if expired_count:
+        await update.effective_message.reply_text(
+            "Срок получения ещё одного вашего приза уже истёк."
+        )
+
+
+async def handle_admin(update, context) -> None:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
+    if str(update.effective_user.id) not in ADMIN_IDS:
+        await update.effective_message.reply_text(
+            "Эта команда доступна только администратору."
+        )
+        return
+    await update.effective_message.reply_text(
+        "Откройте админ-панель. Для входа потребуется пароль.",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Открыть админ-панель", web_app=WebAppInfo(WEBAPP_URL)
+                    )
+                ]
+            ]
+        ),
+    )
 
 
 def require_admin(init_data: str, password: str) -> dict:
@@ -222,27 +302,20 @@ async def lifespan(_: FastAPI):
     bot_application = None
     if BOT_TOKEN:
         if not WEBAPP_URL.startswith("https://"):
-            raise RuntimeError("WEBAPP_URL must be an HTTPS URL when the bot is enabled")
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+            raise RuntimeError(
+                "WEBAPP_URL must be an HTTPS URL for the administrator panel"
+            )
         from telegram.ext import Application, CommandHandler
 
         bot_application = Application.builder().token(BOT_TOKEN).build()
-
-        async def start(update, context):
-            keyboard = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("Открыть призы", web_app=WebAppInfo(WEBAPP_URL))]]
-            )
-            await update.effective_message.reply_text(
-                "Нажмите кнопку, чтобы проверить доступные призы.",
-                reply_markup=keyboard,
-            )
 
         async def show_id(update, context):
             await update.effective_message.reply_text(
                 f"Ваш Telegram ID: {update.effective_user.id}"
             )
 
-        bot_application.add_handler(CommandHandler("start", start))
+        bot_application.add_handler(CommandHandler("start", handle_start))
+        bot_application.add_handler(CommandHandler("admin", handle_admin))
         bot_application.add_handler(CommandHandler("id", show_id))
         await bot_application.initialize()
         await bot_application.start()
@@ -263,12 +336,6 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 @app.get("/")
 def index():
     return FileResponse(ROOT / "static" / "index.html")
-
-
-@app.get("/api/prizes")
-def get_prizes(request: Request):
-    user = validate_init_data(request.headers.get("X-Telegram-Init-Data", ""))
-    return {"prizes": user_prizes(user)}
 
 
 def admin_context(

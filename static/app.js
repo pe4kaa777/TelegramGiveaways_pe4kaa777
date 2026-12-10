@@ -1,9 +1,8 @@
 const telegram = window.Telegram?.WebApp;
 const initData = telegram?.initData || "";
 const message = document.querySelector("#message");
-const prizes = document.querySelector("#prizes");
-const adminPanel = document.querySelector("#admin");
 const passwordInput = document.querySelector("#admin-password");
+const adminContent = document.querySelector("#admin-content");
 
 if (telegram) {
   telegram.ready();
@@ -20,44 +19,10 @@ function showError(error) {
   message.textContent = error.message || "Не удалось выполнить запрос.";
 }
 
-async function loadPrizes() {
-  if (!initData) {
-    message.textContent = "Откройте приложение через Telegram-бота.";
-    return;
-  }
-  try {
-    const response = await fetch("/api/prizes", { headers: headers() });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "Не удалось загрузить призы.");
-    prizes.replaceChildren();
-    if (!data.prizes.length) {
-      message.textContent = "Пока нет доступных призов.";
-      return;
-    }
-    message.textContent = "";
-    for (const prize of data.prizes) {
-      const card = document.createElement("article");
-      const title = document.createElement("p");
-      title.textContent = prize.status === "available"
-        ? `Приз доступен до ${new Date(prize.expires_at).toLocaleString("ru-RU")}`
-        : "Время получения этого приза истекло.";
-      card.append(title);
-      if (prize.voucher_url) {
-        const link = document.createElement("a");
-        link.href = prize.voucher_url;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.textContent = "Открыть ссылку на приз";
-        card.append(link);
-      }
-      prizes.append(card);
-    }
-  } catch (error) {
-    showError(error);
-  }
-}
-
 async function loadAdminPrizes() {
+  if (!initData) {
+    throw new Error("Откройте админ-панель командой /admin в Telegram-боте.");
+  }
   const response = await fetch("/api/admin/prizes", { headers: headers(true) });
   const data = await response.json();
   if (!response.ok) throw new Error(data.detail || "Не удалось загрузить список.");
@@ -102,24 +67,19 @@ async function loadAdminPrizes() {
   }
 }
 
-document.querySelector("#admin-toggle").addEventListener("click", async () => {
-  adminPanel.classList.toggle("hidden");
-  if (!adminPanel.classList.contains("hidden") && passwordInput.value) {
-    try {
-      await loadAdminPrizes();
-    } catch (error) {
-      showError(error);
-    }
-  }
-});
-
-passwordInput.addEventListener("change", async () => {
-  if (!passwordInput.value) return;
+async function login() {
   try {
     await loadAdminPrizes();
+    adminContent.classList.remove("hidden");
+    message.textContent = "Вход выполнен.";
   } catch (error) {
     showError(error);
   }
+}
+
+document.querySelector("#login-button").addEventListener("click", login);
+passwordInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") login();
 });
 
 document.querySelector("#prize-form").addEventListener("submit", async (event) => {
@@ -145,5 +105,3 @@ document.querySelector("#prize-form").addEventListener("submit", async (event) =
     showError(error);
   }
 });
-
-loadPrizes();
