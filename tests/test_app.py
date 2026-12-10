@@ -96,9 +96,12 @@ class PrizeBotTests(unittest.TestCase):
                 """,
                 ("12345", "https://example.test/voucher", expiration, app.utc_now().isoformat()),
             )
-        message = SimpleNamespace(reply_text=AsyncMock())
+        message = SimpleNamespace(
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=54321))
+        )
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_chat=SimpleNamespace(id=12345),
             effective_message=message,
         )
 
@@ -118,6 +121,12 @@ class PrizeBotTests(unittest.TestCase):
                     "SELECT first_delivered_at FROM prizes"
                 ).fetchone()[0]
             )
+            delivery = connection.execute(
+                "SELECT chat_id, message_id, expires_at FROM prize_deliveries"
+            ).fetchone()
+            self.assertEqual(delivery["chat_id"], "12345")
+            self.assertEqual(delivery["message_id"], 54321)
+            self.assertEqual(delivery["expires_at"], expiration)
 
     def test_start_does_not_send_expired_voucher(self):
         expiration = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
@@ -132,6 +141,7 @@ class PrizeBotTests(unittest.TestCase):
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_chat=SimpleNamespace(id=12345),
             effective_message=message,
         )
 
@@ -142,6 +152,36 @@ class PrizeBotTests(unittest.TestCase):
         message.reply_text.assert_awaited_once_with(
             "Срок получения вашего приза истёк."
         )
+
+    def test_expired_delivery_message_is_replaced_and_keyboard_removed(self):
+        expiration = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        with app.db_connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO prize_deliveries (chat_id, message_id, expires_at)
+                VALUES (?, ?, ?)
+                """,
+                ("12345", 54321, expiration),
+            )
+        bot = SimpleNamespace(edit_message_text=AsyncMock())
+
+        import asyncio
+
+        asyncio.run(app.expire_due_deliveries(bot))
+
+        bot.edit_message_text.assert_awaited_once()
+        kwargs = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(kwargs["chat_id"], 12345)
+        self.assertEqual(kwargs["message_id"], 54321)
+        self.assertEqual(kwargs["text"], app.EXPIRED_MESSAGE_TEXT)
+        self.assertEqual(len(kwargs["reply_markup"].inline_keyboard), 0)
+        with app.db_connection() as connection:
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT expired_at FROM prize_deliveries WHERE id = ?",
+                    (cursor.lastrowid,),
+                ).fetchone()[0]
+            )
 
 
 if __name__ == "__main__":

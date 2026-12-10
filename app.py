@@ -1,6 +1,8 @@
+import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -36,6 +38,9 @@ ADMIN_IDS = {
 }
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
 INIT_DATA_MAX_AGE_SECONDS = 24 * 60 * 60
+MESSAGE_EXPIRY_POLL_SECONDS = 5
+EXPIRED_MESSAGE_TEXT = "Время показа сообщения истекло."
+logger = logging.getLogger(__name__)
 
 
 def hash_admin_password(password: str) -> str:
@@ -143,6 +148,23 @@ def init_db() -> None:
             ON prizes (username)
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS prize_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                expired_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS prize_deliveries_expiry_idx
+            ON prize_deliveries (expires_at, expired_at)
+            """
+        )
 
 
 def utc_now() -> datetime:
@@ -200,7 +222,9 @@ def user_prizes(user: dict) -> list:
         return result
 
 
-def mark_prize_delivered(prize_id: int) -> None:
+def mark_prize_delivered(
+    prize_id: int, chat_id: int, message_id: int, expires_at: str
+) -> None:
     with db_connection() as connection:
         connection.execute(
             """
@@ -209,6 +233,66 @@ def mark_prize_delivered(prize_id: int) -> None:
             """,
             (utc_now().isoformat(), prize_id),
         )
+        connection.execute(
+            """
+            INSERT INTO prize_deliveries (chat_id, message_id, expires_at)
+            VALUES (?, ?, ?)
+            """,
+            (str(chat_id), message_id, expires_at),
+        )
+
+
+def mark_delivery_expired(delivery_id: int) -> None:
+    with db_connection() as connection:
+        connection.execute(
+            "UPDATE prize_deliveries SET expired_at = ? WHERE id = ?",
+            (utc_now().isoformat(), delivery_id),
+        )
+
+
+async def expire_due_deliveries(bot) -> None:
+    from telegram import InlineKeyboardMarkup
+    from telegram.error import BadRequest, TelegramError
+
+    now = utc_now().isoformat()
+    with db_connection() as connection:
+        deliveries = connection.execute(
+            """
+            SELECT id, chat_id, message_id
+            FROM prize_deliveries
+            WHERE expired_at IS NULL AND expires_at <= ?
+            ORDER BY id
+            """,
+            (now,),
+        ).fetchall()
+
+    for delivery in deliveries:
+        try:
+            await bot.edit_message_text(
+                chat_id=int(delivery["chat_id"]),
+                message_id=delivery["message_id"],
+                text=EXPIRED_MESSAGE_TEXT,
+                reply_markup=InlineKeyboardMarkup([]),
+            )
+        except BadRequest as error:
+            logger.warning(
+                "Could not edit expired Telegram message %s: %s",
+                delivery["id"],
+                error,
+            )
+        except TelegramError:
+            logger.exception(
+                "Failed to update expired Telegram message %s; it will be retried",
+                delivery["id"],
+            )
+            continue
+        mark_delivery_expired(delivery["id"])
+
+
+async def expiry_worker(bot) -> None:
+    while True:
+        await expire_due_deliveries(bot)
+        await asyncio.sleep(MESSAGE_EXPIRY_POLL_SECONDS)
 
 
 async def handle_start(update, context) -> None:
@@ -250,12 +334,17 @@ async def handle_start(update, context) -> None:
                 ]
             ]
         )
-        await update.effective_message.reply_text(
+        sent_message = await update.effective_message.reply_text(
             "Поздравляем! Ваш приз доступен до "
             f"{expiration.strftime('%d.%m.%Y %H:%M UTC')}.",
             reply_markup=keyboard,
         )
-        mark_prize_delivered(prize["id"])
+        mark_prize_delivered(
+            prize["id"],
+            update.effective_chat.id,
+            sent_message.message_id,
+            prize["expires_at"],
+        )
 
     if expired_count:
         await update.effective_message.reply_text(
@@ -300,6 +389,7 @@ def require_admin(init_data: str, password: str) -> dict:
 async def lifespan(_: FastAPI):
     init_db()
     bot_application = None
+    expiry_task = None
     if BOT_TOKEN:
         if not WEBAPP_URL.startswith("https://"):
             raise RuntimeError(
@@ -320,10 +410,17 @@ async def lifespan(_: FastAPI):
         await bot_application.initialize()
         await bot_application.start()
         await bot_application.updater.start_polling()
+        expiry_task = asyncio.create_task(expiry_worker(bot_application.bot))
     try:
         yield
     finally:
         if bot_application:
+            if expiry_task:
+                expiry_task.cancel()
+                try:
+                    await expiry_task
+                except asyncio.CancelledError:
+                    pass
             await bot_application.updater.stop()
             await bot_application.stop()
             await bot_application.shutdown()
