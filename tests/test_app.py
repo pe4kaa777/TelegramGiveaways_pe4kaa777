@@ -65,6 +65,7 @@ class PrizeBotTests(unittest.TestCase):
             page = client.get("/")
             script = client.get("/static/app.js")
             health = client.get("/health")
+            health_head = client.head("/health")
         finally:
             client.close()
 
@@ -73,6 +74,7 @@ class PrizeBotTests(unittest.TestCase):
             self.assertIn("no-store", response.headers["cache-control"])
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.text, "ok")
+        self.assertEqual(health_head.status_code, 200)
 
     def test_username_prize_binds_to_id_and_is_hidden_after_expiration(self):
         expiration = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()

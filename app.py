@@ -1214,7 +1214,7 @@ app = FastAPI(title="Telegram Prize Bot", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
-@app.get("/health", response_class=PlainTextResponse)
+@app.api_route("/health", methods=["GET", "HEAD"], response_class=PlainTextResponse)
 def health():
     return PlainTextResponse("ok")
 
