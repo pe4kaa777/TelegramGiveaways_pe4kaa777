@@ -19,6 +19,24 @@ function showError(error) {
   message.textContent = error.message || "Не удалось выполнить запрос.";
 }
 
+function formatProofDuration(seconds) {
+  let remaining = Number(seconds);
+  const parts = [];
+  for (const [unitSeconds, suffix] of [
+    [86400, "д"],
+    [3600, "ч"],
+    [60, "м"],
+    [1, "с"],
+  ]) {
+    const amount = Math.floor(remaining / unitSeconds);
+    if (amount) {
+      parts.push(`${amount}${suffix}`);
+      remaining %= unitSeconds;
+    }
+  }
+  return parts.join(" ") || "0с";
+}
+
 async function loadAdminPrizes() {
   if (!initData) {
     throw new Error("Откройте админ-панель командой /admin в Telegram-боте.");
@@ -36,6 +54,7 @@ async function loadAdminPrizes() {
       : `@${prize.username} (ещё не привязан)`;
     description.textContent =
       `#${prize.id} · ${recipient} · до ${new Date(prize.expires_at).toLocaleString("ru-RU")}` +
+      ` · видео: ${formatProofDuration(prize.proof_duration_seconds)}` +
       (prize.first_delivered_at
         ? ` · впервые выдан ${new Date(prize.first_delivered_at).toLocaleString("ru-RU")}`
         : "");
@@ -94,6 +113,7 @@ document.querySelector("#prize-form").addEventListener("submit", async (event) =
         identifier: document.querySelector("#identifier").value.trim(),
         voucher_url: document.querySelector("#voucher-url").value.trim(),
         expires_at: new Date(localExpiry).toISOString(),
+        proof_duration: document.querySelector("#proof-duration").value.trim(),
       }),
     });
     const data = response.status === 204 ? {} : await response.json();

@@ -10,12 +10,13 @@ import sqlite3
 import sys
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,13 +33,19 @@ DATABASE_PATH = Path(
     os.getenv("DATABASE_PATH") or str(ROOT / "data" / "prizes.sqlite3")
 )
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "")
+WEBAPP_URL = os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL", "")
 ADMIN_IDS = {
     item.strip() for item in os.getenv("ADMIN_IDS", "").split(",") if item.strip()
 }
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
+MODERATION_CHAT_ID = os.getenv("MODERATION_CHAT_ID", "").strip()
+REVIEW_CHANNEL_ID = os.getenv("REVIEW_CHANNEL_ID", "").strip()
+ADMIN_USERNAME = "pe4kaa777"
 INIT_DATA_MAX_AGE_SECONDS = 24 * 60 * 60
 MESSAGE_EXPIRY_POLL_SECONDS = 5
+DEFAULT_PROOF_DURATION_SECONDS = 60 * 60
+PROOF_DURATION_PATTERN = re.compile(r"(?:\s*\d+\s*[smhd]\s*)+", re.IGNORECASE)
+PROOF_DURATION_PART_PATTERN = re.compile(r"(\d+)\s*([smhd])", re.IGNORECASE)
 EXPIRED_MESSAGE_TEXT = "Время показа сообщения истекло."
 logger = logging.getLogger(__name__)
 
@@ -131,11 +138,22 @@ def init_db() -> None:
                 username TEXT,
                 voucher_url TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
+                proof_duration_seconds INTEGER NOT NULL DEFAULT 3600,
                 created_at TEXT NOT NULL,
                 first_delivered_at TEXT
             )
             """
         )
+        prize_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(prizes)")
+        }
+        if "proof_duration_seconds" not in prize_columns:
+            connection.execute(
+                """
+                ALTER TABLE prizes
+                ADD COLUMN proof_duration_seconds INTEGER NOT NULL DEFAULT 3600
+                """
+            )
         connection.execute(
             """
             CREATE INDEX IF NOT EXISTS prizes_telegram_id_idx
@@ -165,6 +183,69 @@ def init_db() -> None:
             ON prize_deliveries (expires_at, expired_at)
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS prize_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                prize_id INTEGER NOT NULL,
+                telegram_id TEXT NOT NULL,
+                username TEXT,
+                chat_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                clicked_at TEXT,
+                proof_deadline_at TEXT,
+                timeout_notified_at TEXT,
+                proof_duration_seconds INTEGER NOT NULL DEFAULT 3600,
+                status TEXT NOT NULL DEFAULT 'issued'
+            )
+            """
+        )
+        claim_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(prize_claims)")
+        }
+        if "proof_duration_seconds" not in claim_columns:
+            connection.execute(
+                """
+                ALTER TABLE prize_claims
+                ADD COLUMN proof_duration_seconds INTEGER NOT NULL DEFAULT 3600
+                """
+            )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS prize_claims_pending_proof_idx
+            ON prize_claims (telegram_id, status, clicked_at)
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS prize_claims_deadline_idx
+            ON prize_claims (proof_deadline_at, timeout_notified_at)
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS proof_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_id INTEGER NOT NULL,
+                source_chat_id TEXT NOT NULL,
+                source_message_id INTEGER NOT NULL,
+                received_at TEXT NOT NULL,
+                is_late INTEGER NOT NULL,
+                moderation_chat_id TEXT NOT NULL,
+                moderation_message_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'forwarding',
+                FOREIGN KEY (claim_id) REFERENCES prize_claims(id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS proof_submissions_claim_idx
+            ON proof_submissions (claim_id, status)
+            """
+        )
 
 
 def utc_now() -> datetime:
@@ -184,11 +265,54 @@ def parse_expiration(value: str) -> datetime:
     return expiration
 
 
+def parse_proof_duration(value: str) -> int:
+    value = value.strip()
+    if (
+        not value
+        or len(value) > 32
+        or not PROOF_DURATION_PATTERN.fullmatch(value)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Укажите срок как 1h, 60m или 1h30m (допустимы s, m, h, d).",
+        )
+
+    multipliers = {"s": 1, "m": 60, "h": 60 * 60, "d": 24 * 60 * 60}
+    seconds = sum(
+        int(amount) * multipliers[unit.lower()]
+        for amount, unit in PROOF_DURATION_PART_PATTERN.findall(value)
+    )
+    if seconds <= 0:
+        raise HTTPException(
+            status_code=422, detail="Срок на видео-доказательство должен быть больше нуля."
+        )
+    try:
+        timedelta(seconds=seconds)
+    except OverflowError:
+        raise HTTPException(status_code=422, detail="Указан слишком большой срок.")
+    return seconds
+
+
+def format_proof_duration(seconds: int) -> str:
+    parts = []
+    for unit_seconds, suffix in (
+        (24 * 60 * 60, "дн."),
+        (60 * 60, "ч"),
+        (60, "мин"),
+        (1, "с"),
+    ):
+        amount, seconds = divmod(seconds, unit_seconds)
+        if amount:
+            parts.append(f"{amount} {suffix}")
+    return " ".join(parts)
+
+
 class PrizeInput(BaseModel):
     identifier_type: str
     identifier: str = Field(min_length=1, max_length=100)
     voucher_url: str = Field(min_length=8, max_length=2048)
     expires_at: str
+    proof_duration: str = Field(default="1h", min_length=1, max_length=32)
 
 
 def user_prizes(user: dict) -> list:
@@ -217,9 +341,222 @@ def user_prizes(user: dict) -> list:
                     "status": "available" if available else "expired",
                     "expires_at": row["expires_at"],
                     "voucher_url": row["voucher_url"] if available else None,
+                    "proof_duration_seconds": row["proof_duration_seconds"],
                 }
             )
         return result
+
+
+def create_claim_link(
+    prize_id: int,
+    telegram_id: str,
+    username: Optional[str],
+    chat_id: int,
+    proof_duration_seconds: int = DEFAULT_PROOF_DURATION_SECONDS,
+) -> str:
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with db_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO prize_claims
+                (token_hash, prize_id, telegram_id, username, chat_id, created_at,
+                 proof_duration_seconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                token_hash,
+                prize_id,
+                telegram_id,
+                username,
+                str(chat_id),
+                utc_now().isoformat(),
+                proof_duration_seconds,
+            ),
+        )
+    return token
+
+
+def register_claim_click(
+    token: str, expected_telegram_id: Optional[str] = None
+) -> tuple[str, str, int, int]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", token):
+        raise HTTPException(status_code=404, detail="Ссылка не найдена.")
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = utc_now()
+    with db_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        claim = connection.execute(
+            """
+            SELECT c.id, c.clicked_at, c.telegram_id, c.proof_duration_seconds,
+                   p.id AS prize_id, p.voucher_url, p.expires_at
+            FROM prize_claims c
+            JOIN prizes p ON p.id = c.prize_id
+            WHERE c.token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+        if claim is None:
+            raise HTTPException(status_code=404, detail="Ссылка не найдена.")
+
+        if (
+            expected_telegram_id is not None
+            and claim["telegram_id"] != expected_telegram_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Эта кнопка предназначена для другого победителя.",
+            )
+
+        expiration = datetime.fromisoformat(claim["expires_at"])
+        if now >= expiration:
+            raise HTTPException(status_code=410, detail="Срок получения приза истёк.")
+
+        if claim["clicked_at"] is None:
+            connection.execute(
+                """
+                UPDATE prize_claims
+                SET clicked_at = ?, proof_deadline_at = ?, status = 'waiting_video'
+                WHERE id = ? AND clicked_at IS NULL
+                """,
+                (
+                    now.isoformat(),
+                    (
+                        now
+                        + timedelta(seconds=claim["proof_duration_seconds"])
+                    ).isoformat(),
+                    claim["id"],
+                ),
+            )
+        return (
+            claim["voucher_url"],
+            claim["expires_at"],
+            claim["prize_id"],
+            claim["proof_duration_seconds"],
+        )
+
+
+def find_claim_waiting_for_video(telegram_id: str):
+    with db_connection() as connection:
+        return connection.execute(
+            """
+            SELECT *
+            FROM prize_claims
+            WHERE telegram_id = ?
+              AND status IN ('waiting_video', 'resend_requested')
+              AND clicked_at IS NOT NULL
+            ORDER BY clicked_at DESC, id DESC
+            LIMIT 1
+            """,
+            (telegram_id,),
+        ).fetchone()
+
+
+def create_proof_submission(
+    claim_id: int,
+    source_chat_id: int,
+    source_message_id: int,
+    moderation_chat_id: str,
+    is_late: bool,
+) -> int:
+    with db_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO proof_submissions
+                (claim_id, source_chat_id, source_message_id, received_at, is_late,
+                 moderation_chat_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                claim_id,
+                str(source_chat_id),
+                source_message_id,
+                utc_now().isoformat(),
+                int(is_late),
+                moderation_chat_id,
+            ),
+        )
+        connection.execute(
+            "UPDATE prize_claims SET status = 'review' WHERE id = ?",
+            (claim_id,),
+        )
+        return cursor.lastrowid
+
+
+def mark_submission_forwarded(
+    submission_id: int, moderation_message_id: int
+) -> None:
+    with db_connection() as connection:
+        connection.execute(
+            """
+            UPDATE proof_submissions
+            SET moderation_message_id = ?, status = 'pending'
+            WHERE id = ?
+            """,
+            (moderation_message_id, submission_id),
+        )
+
+
+def set_proof_status(
+    submission_id: int,
+    claim_id: int,
+    submission_status: str,
+    claim_status: str,
+) -> None:
+    with db_connection() as connection:
+        connection.execute(
+            "UPDATE proof_submissions SET status = ? WHERE id = ?",
+            (submission_status, submission_id),
+        )
+        connection.execute(
+            "UPDATE prize_claims SET status = ? WHERE id = ?",
+            (claim_status, claim_id),
+        )
+
+
+def get_proof_submission(submission_id: int):
+    with db_connection() as connection:
+        return connection.execute(
+            """
+            SELECT s.*, c.telegram_id, c.prize_id
+            FROM proof_submissions s
+            JOIN prize_claims c ON c.id = s.claim_id
+            WHERE s.id = ?
+            """,
+            (submission_id,),
+        ).fetchone()
+
+
+def get_claim_for_submission(claim_id: int):
+    with db_connection() as connection:
+        return connection.execute(
+            "SELECT * FROM prize_claims WHERE id = ?", (claim_id,)
+        ).fetchone()
+
+
+def moderation_destinations() -> list[str]:
+    destinations = [MODERATION_CHAT_ID] if MODERATION_CHAT_ID else []
+    destinations.extend(sorted(ADMIN_IDS))
+    return list(dict.fromkeys(destinations))
+
+
+async def notify_moderators(bot, text: str) -> bool:
+    from telegram.error import TelegramError
+
+    sent = False
+    destinations = moderation_destinations()
+    if not destinations:
+        logger.error("No moderator or administrator destinations are configured")
+        return False
+    for chat_id in destinations:
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+        except TelegramError:
+            logger.exception("Could not notify a moderator destination")
+        else:
+            sent = True
+    return sent
 
 
 def mark_prize_delivered(
@@ -292,11 +629,18 @@ async def expire_due_deliveries(bot) -> None:
 async def expiry_worker(bot) -> None:
     while True:
         await expire_due_deliveries(bot)
+        await notify_missing_proof(bot)
         await asyncio.sleep(MESSAGE_EXPIRY_POLL_SECONDS)
 
 
 async def handle_start(update, context) -> None:
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text(
+            "Откройте личный чат с ботом и отправьте /start, чтобы получить приз."
+        )
+        return
 
     telegram_user = update.effective_user
     username = telegram_user.username
@@ -325,18 +669,28 @@ async def handle_start(update, context) -> None:
         expiration = datetime.fromisoformat(prize["expires_at"]).astimezone(
             timezone.utc
         )
+        claim_token = create_claim_link(
+            prize["id"],
+            str(telegram_user.id),
+            username.lower() if username else None,
+            update.effective_chat.id,
+            prize["proof_duration_seconds"],
+        )
         keyboard = InlineKeyboardMarkup(
             [
                 [
                     InlineKeyboardButton(
-                        "Забрать приз", url=prize["voucher_url"]
+                        "Получить приз",
+                        callback_data=f"claim:{claim_token}:get",
                     )
                 ]
             ]
         )
         sent_message = await update.effective_message.reply_text(
             "Поздравляем! Ваш приз доступен до "
-            f"{expiration.strftime('%d.%m.%Y %H:%M UTC')}.",
+            f"{expiration.strftime('%d.%m.%Y %H:%M UTC')}.\n"
+            "Нажмите «Получить приз»: бот отправит ссылку и инструкции "
+            "по видео-доказательству.",
             reply_markup=keyboard,
         )
         mark_prize_delivered(
@@ -350,6 +704,411 @@ async def handle_start(update, context) -> None:
         await update.effective_message.reply_text(
             "Срок получения ещё одного вашего приза уже истёк."
         )
+
+
+async def handle_claim_callback(update, context, claim_token: str) -> None:
+    from telegram import InlineKeyboardMarkup
+    from telegram.error import TelegramError
+
+    query = update.callback_query
+    if query.message is None or query.message.chat.type != "private":
+        await query.answer(
+            "Откройте личный чат с ботом, чтобы получить ссылку.", show_alert=True
+        )
+        return
+
+    try:
+        voucher_url, expires_at, prize_id, proof_duration_seconds = (
+            register_claim_click(claim_token, str(query.from_user.id))
+        )
+    except HTTPException as error:
+        await query.answer(error.detail, show_alert=True)
+        return
+
+    await query.answer()
+    try:
+        link_message = await context.bot.send_message(
+            chat_id=query.message.chat.id,
+            text=(
+                f"Ссылка на ваш приз:\n{voucher_url}\n\n"
+                "От вас также потребуется видео-доказательство того, как вы "
+                "получаете приз. Отправьте видео сюда, в чат с ботом, — "
+                "модерация его проверит.\n"
+                "Видео нужно прислать в течение "
+                f"{format_proof_duration(proof_duration_seconds)} с момента нажатия. "
+                "Если оно не поступит, администратор получит уведомление."
+            ),
+            disable_web_page_preview=True,
+        )
+    except TelegramError:
+        logger.exception("Could not send prize link after claim callback")
+        return
+
+    mark_prize_delivered(
+        prize_id,
+        query.message.chat.id,
+        link_message.message_id,
+        expires_at,
+    )
+    try:
+        await query.edit_message_text(
+            "Приз получен. Ссылка и инструкции отправлены следующим сообщением.",
+            reply_markup=InlineKeyboardMarkup([]),
+        )
+    except TelegramError:
+        logger.exception("Could not remove the used claim button")
+
+
+async def handle_video(update, context) -> None:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.error import TelegramError
+
+    telegram_user = update.effective_user
+    message = update.effective_message
+    if update.effective_chat.type != "private":
+        await message.reply_text(
+            "Отправьте видео в личный чат с ботом, чтобы оно не появилось в группе."
+        )
+        return
+
+    claim = find_claim_waiting_for_video(str(telegram_user.id))
+    if claim is None:
+        await message.reply_text(
+            "Сначала нажмите кнопку получения приза, чтобы начать отсчёт времени "
+            "и отправить видео-доказательство."
+        )
+        return
+
+    moderator_chat_id = MODERATION_CHAT_ID or next(iter(sorted(ADMIN_IDS)), "")
+    if not moderator_chat_id:
+        logger.error("No moderator or administrator chat is configured")
+        await message.reply_text(
+            "Не удалось передать видео на проверку. Сообщите администратору."
+        )
+        return
+
+    deadline = datetime.fromisoformat(claim["proof_deadline_at"])
+    is_late = utc_now() > deadline
+    previous_status = claim["status"]
+    submission_id = create_proof_submission(
+        claim["id"],
+        message.chat_id,
+        message.message_id,
+        moderator_chat_id,
+        is_late,
+    )
+    username = telegram_user.username
+    recipient = f"@{escape(username)}" if username else "без username"
+    late_text = "\nВидео получено позже установленного часа." if is_late else ""
+    caption = (
+        f"Видео-доказательство от {recipient} (ID {telegram_user.id}), "
+        f"приз #{claim['prize_id']}.\n"
+        f"@{ADMIN_USERNAME}{late_text}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Опубликовать", callback_data=f"proof:{submission_id}:publish"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "Попросить переслать",
+                    callback_data=f"proof:{submission_id}:resend",
+                ),
+                InlineKeyboardButton(
+                    "Игнорировать", callback_data=f"proof:{submission_id}:ignore"
+                ),
+            ],
+        ]
+    )
+    try:
+        moderator_message = await context.bot.copy_message(
+            chat_id=moderator_chat_id,
+            from_chat_id=message.chat_id,
+            message_id=message.message_id,
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    except TelegramError:
+        set_proof_status(
+            submission_id,
+            claim["id"],
+            "delivery_failed",
+            previous_status,
+        )
+        logger.exception("Could not forward proof submission %s", submission_id)
+        await message.reply_text(
+            "Не удалось передать видео администратору. Попробуйте отправить его ещё раз."
+        )
+        return
+
+    mark_submission_forwarded(submission_id, moderator_message.message_id)
+    await message.reply_text(
+        "Видео отправлено администратору на проверку."
+        + (" Администратор увидит, что срок был превышен." if is_late else "")
+    )
+
+
+async def handle_proof_callback(update, context, submission_id: int, action: str) -> None:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.error import TelegramError
+
+    query = update.callback_query
+    if str(query.from_user.id) not in ADMIN_IDS:
+        await query.answer("Это действие доступно только администратору.", show_alert=True)
+        return
+
+    submission = get_proof_submission(submission_id)
+    if submission is None or submission["status"] != "pending":
+        await query.answer("Это видео уже обработано.", show_alert=True)
+        return
+    claim = get_claim_for_submission(submission["claim_id"])
+    if claim is None:
+        await query.answer("Не удалось найти заявку.", show_alert=True)
+        return
+
+    if action == "ignore":
+        set_proof_status(submission_id, claim["id"], "ignored", "ignored")
+        await query.edit_message_reply_markup(
+            reply_markup=InlineKeyboardMarkup([])
+        )
+        await query.answer("Видео проигнорировано.")
+        return
+
+    if action == "resend":
+        now = utc_now()
+        with db_connection() as connection:
+            connection.execute(
+                """
+                UPDATE prize_claims
+                SET status = 'resend_requested', proof_deadline_at = ?,
+                    timeout_notified_at = NULL
+                WHERE id = ?
+                """,
+                (
+                    (
+                        now
+                        + timedelta(seconds=claim["proof_duration_seconds"])
+                    ).isoformat(),
+                    claim["id"],
+                ),
+            )
+            connection.execute(
+                "UPDATE proof_submissions SET status = 'resend_requested' WHERE id = ?",
+                (submission_id,),
+            )
+        try:
+            await context.bot.send_message(
+                chat_id=claim["telegram_id"],
+                text=(
+                    "Администратор попросил отправить новое видео-доказательство. "
+                    "Пожалуйста, пришлите видео в течение "
+                    f"{format_proof_duration(claim['proof_duration_seconds'])}."
+                ),
+            )
+        except TelegramError:
+            set_proof_status(submission_id, claim["id"], "pending", "review")
+            logger.exception(
+                "Could not request a new proof video for submission %s",
+                submission_id,
+            )
+            await query.answer(
+                "Не удалось написать победителю. Проверьте личный чат бота.",
+                show_alert=True,
+            )
+            return
+        await query.edit_message_reply_markup(
+            reply_markup=InlineKeyboardMarkup([])
+        )
+        await query.answer("Победителю отправлен запрос нового видео.")
+        return
+
+    if action == "publish":
+        if not REVIEW_CHANNEL_ID:
+            await query.answer(
+                "Сначала настройте REVIEW_CHANNEL_ID и добавьте бота администратором канала.",
+                show_alert=True,
+            )
+            return
+        consent_keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Разрешаю публикацию",
+                        callback_data=f"consent:{submission_id}:yes",
+                    ),
+                    InlineKeyboardButton(
+                        "Не разрешаю",
+                        callback_data=f"consent:{submission_id}:no",
+                    ),
+                ]
+            ]
+        )
+        set_proof_status(
+            submission_id, claim["id"], "awaiting_consent", "awaiting_consent"
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=claim["telegram_id"],
+                text=(
+                    "Администратор хочет опубликовать ваше видео в канале. "
+                    "Разрешаете публикацию?"
+                ),
+                reply_markup=consent_keyboard,
+            )
+        except TelegramError:
+            set_proof_status(submission_id, claim["id"], "pending", "review")
+            logger.exception(
+                "Could not request publication consent for submission %s",
+                submission_id,
+            )
+            await query.answer(
+                "Не удалось запросить согласие у победителя.",
+                show_alert=True,
+            )
+            return
+        await query.edit_message_reply_markup(
+            reply_markup=InlineKeyboardMarkup([])
+        )
+        await query.answer("Запрос согласия отправлен победителю.")
+        return
+
+    await query.answer("Неизвестное действие.", show_alert=True)
+
+
+async def handle_consent_callback(update, context, submission_id: int, decision: str) -> None:
+    from telegram.error import TelegramError
+
+    query = update.callback_query
+    submission = get_proof_submission(submission_id)
+    if submission is None or submission["status"] != "awaiting_consent":
+        await query.answer("Этот запрос уже обработан.", show_alert=True)
+        return
+    if str(query.from_user.id) != submission["telegram_id"]:
+        await query.answer(
+            "Только победитель может ответить на этот запрос.", show_alert=True
+        )
+        return
+
+    claim = get_claim_for_submission(submission["claim_id"])
+    if claim is None:
+        await query.answer("Не удалось найти заявку.", show_alert=True)
+        return
+
+    if decision == "no":
+        set_proof_status(
+            submission_id, claim["id"], "consent_denied", "consent_denied"
+        )
+        await query.edit_message_text("Публиковать видео не будем.")
+        await notify_moderators(
+            context.bot,
+            f"@{ADMIN_USERNAME}: победитель ID {claim['telegram_id']} "
+            "не дал согласие на публикацию видео.",
+        )
+        await query.answer("Ваш выбор сохранён.")
+        return
+
+    if decision != "yes":
+        await query.answer("Неизвестный ответ.", show_alert=True)
+        return
+
+    if not REVIEW_CHANNEL_ID:
+        await query.answer("Канал для отзывов не настроен.", show_alert=True)
+        return
+    recipient = (
+        f"@{claim['username']}" if claim["username"] else "без username"
+    )
+    caption = f"Видео-пруф от {recipient} (ID {claim['telegram_id']})"
+    try:
+        await context.bot.copy_message(
+            chat_id=REVIEW_CHANNEL_ID,
+            from_chat_id=submission["source_chat_id"],
+            message_id=submission["source_message_id"],
+            caption=caption,
+        )
+    except TelegramError:
+        logger.exception(
+            "Could not publish consented proof submission %s", submission_id
+        )
+        await query.answer(
+            "Не удалось опубликовать видео. Попробуйте позже.", show_alert=True
+        )
+        return
+
+    set_proof_status(submission_id, claim["id"], "published", "published")
+    await query.edit_message_text("Спасибо! Видео опубликовано в канале.")
+    await notify_moderators(
+        context.bot,
+        f"@{ADMIN_USERNAME}: {caption} опубликовано.",
+    )
+    await query.answer("Видео опубликовано.")
+
+
+async def handle_callback(update, context) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    parts = query.data.split(":")
+    if len(parts) != 3:
+        await query.answer("Неизвестное действие.", show_alert=True)
+        return
+    action_type, raw_id, action = parts
+    logger.info("Received Telegram callback action: %s", action_type)
+    if action_type == "claim":
+        if action != "get":
+            await query.answer("Неизвестное действие.", show_alert=True)
+            return
+        await handle_claim_callback(update, context, raw_id)
+        return
+
+    try:
+        record_id = int(raw_id)
+    except ValueError:
+        await query.answer("Некорректный запрос.", show_alert=True)
+        return
+
+    if action_type == "proof":
+        await handle_proof_callback(update, context, record_id, action)
+    elif action_type == "consent":
+        await handle_consent_callback(update, context, record_id, action)
+    else:
+        await query.answer("Неизвестное действие.", show_alert=True)
+
+
+async def notify_missing_proof(bot) -> None:
+    now = utc_now().isoformat()
+    with db_connection() as connection:
+        claims = connection.execute(
+            """
+            SELECT id, telegram_id, username, prize_id, proof_duration_seconds
+            FROM prize_claims
+            WHERE status IN ('waiting_video', 'resend_requested')
+              AND proof_deadline_at <= ?
+              AND timeout_notified_at IS NULL
+            ORDER BY proof_deadline_at
+            """,
+            (now,),
+        ).fetchall()
+
+    for claim in claims:
+        winner = (
+            f"@{claim['username']}"
+            if claim["username"]
+            else f"ID {claim['telegram_id']}"
+        )
+        text = (
+            f"@{ADMIN_USERNAME}, победитель {winner} нажал кнопку получения приза "
+            f"#{claim['prize_id']}, но не прислал видео в течение "
+            f"{format_proof_duration(claim['proof_duration_seconds'])}."
+        )
+        if await notify_moderators(bot, text):
+            with db_connection() as connection:
+                connection.execute(
+                    "UPDATE prize_claims SET timeout_notified_at = ? WHERE id = ?",
+                    (utc_now().isoformat(), claim["id"]),
+                )
 
 
 async def handle_admin(update, context) -> None:
@@ -395,9 +1154,27 @@ async def lifespan(_: FastAPI):
             raise RuntimeError(
                 "WEBAPP_URL must be an HTTPS URL for the administrator panel"
             )
-        from telegram.ext import Application, CommandHandler
+        from telegram import Update
+        from telegram.ext import (
+            Application,
+            CallbackQueryHandler,
+            CommandHandler,
+            MessageHandler,
+            filters,
+        )
 
         bot_application = Application.builder().token(BOT_TOKEN).build()
+
+        async def log_telegram_error(_, context):
+            if context.error is not None:
+                logger.error(
+                    "Unhandled Telegram update error",
+                    exc_info=(
+                        type(context.error),
+                        context.error,
+                        context.error.__traceback__,
+                    ),
+                )
 
         async def show_id(update, context):
             await update.effective_message.reply_text(
@@ -407,9 +1184,16 @@ async def lifespan(_: FastAPI):
         bot_application.add_handler(CommandHandler("start", handle_start))
         bot_application.add_handler(CommandHandler("admin", handle_admin))
         bot_application.add_handler(CommandHandler("id", show_id))
+        bot_application.add_handler(
+            MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video)
+        )
+        bot_application.add_handler(CallbackQueryHandler(handle_callback))
+        bot_application.add_error_handler(log_telegram_error)
         await bot_application.initialize()
         await bot_application.start()
-        await bot_application.updater.start_polling()
+        await bot_application.updater.start_polling(
+            allowed_updates=Update.ALL_TYPES
+        )
         expiry_task = asyncio.create_task(expiry_worker(bot_application.bot))
     try:
         yield
@@ -430,9 +1214,30 @@ app = FastAPI(title="Telegram Prize Bot", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
+@app.get("/health", response_class=PlainTextResponse)
+def health():
+    return PlainTextResponse("ok")
+
+
+@app.middleware("http")
+async def disable_admin_panel_cache(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
 @app.get("/")
 def index():
     return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.get("/claim/{token}")
+def claim_redirect(token: str):
+    voucher_url, _, _, _ = register_claim_click(token)
+    return RedirectResponse(voucher_url, status_code=302)
 
 
 def admin_context(
@@ -462,6 +1267,7 @@ def create_prize(
 ):
     admin_context(request, x_admin_password)
     expiration = parse_expiration(prize.expires_at)
+    proof_duration_seconds = parse_proof_duration(prize.proof_duration)
     url = prize.voucher_url.strip()
     if not re.match(r"^https?://", url, re.IGNORECASE):
         raise HTTPException(status_code=422, detail="Voucher must be an HTTP(S) URL")
@@ -483,8 +1289,10 @@ def create_prize(
     with db_connection() as connection:
         cursor = connection.execute(
             """
-            INSERT INTO prizes (telegram_id, username, voucher_url, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO prizes
+                (telegram_id, username, voucher_url, expires_at, created_at,
+                 proof_duration_seconds)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 telegram_id,
@@ -492,6 +1300,7 @@ def create_prize(
                 url,
                 expiration.isoformat(),
                 utc_now().isoformat(),
+                proof_duration_seconds,
             ),
         )
     return {"id": cursor.lastrowid}
@@ -521,4 +1330,9 @@ if __name__ == "__main__":
     else:
         import uvicorn
 
-        uvicorn.run("app:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+        uvicorn.run(
+            "app:app",
+            host="0.0.0.0",
+            port=int(os.getenv("PORT", "8000")),
+            access_log=False,
+        )

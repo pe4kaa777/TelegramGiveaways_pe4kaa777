@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: telegram-prize-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: ADMIN_PASSWORD_HASH
+        sync: false
+      - key: MODERATION_CHAT_ID
+        sync: false
+      - key: REVIEW_CHANNEL_ID
+        sync: false

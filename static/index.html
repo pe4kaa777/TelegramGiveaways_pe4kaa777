@@ -36,6 +36,10 @@
             <label>Получить до
               <input id="expires-at" type="datetime-local" required>
             </label>
+            <label>Время на видео-доказательство
+              <input id="proof-duration" type="text" required maxlength="32" value="1h" placeholder="Например: 1h, 60m или 1h30m">
+              <small>Единицы: s — секунды, m — минуты, h — часы, d — дни.</small>
+            </label>
             <button type="submit">Назначить приз</button>
           </form>
           <h3>Назначенные призы</h3>
