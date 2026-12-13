@@ -684,26 +684,10 @@ def find_support_reply(admin_chat_id: str, reply_message_id: int):
 
 async def handle_support_command(update, context) -> None:
     telegram_user = update.effective_user
-    args = ""
-    if update.effective_message.text:
-        parts = update.effective_message.text.strip().split(maxsplit=1)
-        args = parts[1].strip().lower() if len(parts) > 1 else ""
 
     if update.effective_chat.type != "private":
         await update.effective_message.reply_text(
             "Техподдержка доступна только в личном чате с ботом."
-        )
-        return
-
-    if args in ("off", "stop", "выкл", "стоп"):
-        set_support_active(
-            str(telegram_user.id),
-            update.effective_chat.id,
-            telegram_user.username,
-            False,
-        )
-        await update.effective_message.reply_text(
-            "Режим техподдержки выключен."
         )
         return
 
@@ -717,7 +701,27 @@ async def handle_support_command(update, context) -> None:
         "Режим техподдержки включён.\n"
         "Отправляйте сюда текст, фото, видео, документы или другие сообщения — "
         "они попадут администратору. Ответы администратор отправит вам этим же ботом.\n"
-        "Чтобы выключить: /support stop"
+        "Чтобы выключить: /supportstop"
+    )
+
+
+async def handle_support_stop_command(update, context) -> None:
+    telegram_user = update.effective_user
+
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text(
+            "Техподдержка доступна только в личном чате с ботом."
+        )
+        return
+
+    set_support_active(
+        str(telegram_user.id),
+        update.effective_chat.id,
+        telegram_user.username,
+        False,
+    )
+    await update.effective_message.reply_text(
+        "Режим техподдержки выключен."
     )
 
 
@@ -1443,6 +1447,9 @@ async def lifespan(_: FastAPI):
         bot_application.add_handler(CommandHandler("admin", handle_admin))
         bot_application.add_handler(CommandHandler("id", show_id))
         bot_application.add_handler(CommandHandler("support", handle_support_command))
+        bot_application.add_handler(
+            CommandHandler("supportstop", handle_support_stop_command)
+        )
         bot_application.add_handler(MessageHandler(filters.ALL, handle_support_message))
         bot_application.add_handler(CallbackQueryHandler(handle_callback))
         bot_application.add_error_handler(log_telegram_error)

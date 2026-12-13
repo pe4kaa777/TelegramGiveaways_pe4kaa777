@@ -688,6 +688,26 @@ class PrizeBotTests(unittest.TestCase):
         self.assertIn("@winner", info_text)
         self.assertIn("ID 12345", info_text)
 
+    def test_supportstop_command_deactivates_support(self):
+        app.set_support_active("12345", 12345, "winner", True)
+        message = SimpleNamespace(
+            text="/supportstop",
+            reply_text=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_chat=SimpleNamespace(id=12345, type="private"),
+            effective_message=message,
+        )
+
+        asyncio.run(app.handle_support_stop_command(update, SimpleNamespace()))
+
+        message.reply_text.assert_awaited_once_with(
+            "Режим техподдержки выключен."
+        )
+        thread = app.get_support_thread("12345")
+        self.assertEqual(thread["active"], 0)
+
     def test_admin_reply_is_copied_to_support_user_without_forward_marker(self):
         app.set_support_active("12345", 12345, "winner", True)
         app.save_support_message(
