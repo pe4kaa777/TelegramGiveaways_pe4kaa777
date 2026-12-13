@@ -627,6 +627,144 @@ class PrizeBotTests(unittest.TestCase):
             (deadline - now).total_seconds(), 5400, delta=2
         )
 
+    def test_support_command_activates_and_forwards_messages(self):
+        message = SimpleNamespace(
+            text="/support",
+            chat_id=12345,
+            message_id=987,
+            reply_text=AsyncMock(),
+            video=None,
+            document=None,
+            reply_to_message=None,
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_chat=SimpleNamespace(id=12345, type="private"),
+            effective_message=message,
+        )
+
+        asyncio.run(app.handle_support_command(update, SimpleNamespace()))
+
+        message.reply_text.assert_awaited_once()
+        thread = app.get_support_thread("12345")
+        self.assertEqual(thread["active"], 1)
+
+        forwarded_message = SimpleNamespace(
+            text="Здравствуйте!",
+            chat_id=12345,
+            message_id=988,
+            reply_text=AsyncMock(),
+            video=None,
+            document=None,
+            reply_to_message=None,
+        )
+        forwarded_update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345, username="winner"),
+            effective_chat=SimpleNamespace(id=12345, type="private"),
+            effective_message=forwarded_message,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(
+                copy_message=AsyncMock(
+                    side_effect=[
+                        SimpleNamespace(message_id=654),
+                        SimpleNamespace(message_id=655),
+                    ]
+                ),
+                send_message=AsyncMock(
+                    return_value=SimpleNamespace(message_id=656)
+                ),
+            )
+        )
+
+        asyncio.run(app.handle_support_message(forwarded_update, context))
+
+        self.assertEqual(context.bot.copy_message.await_count, 1)
+        copy_kwargs = context.bot.copy_message.await_args.kwargs
+        self.assertEqual(copy_kwargs["chat_id"], 999)
+        self.assertEqual(copy_kwargs["from_chat_id"], 12345)
+        context.bot.send_message.assert_awaited_once()
+        info_text = context.bot.send_message.await_args.kwargs["text"]
+        self.assertIn("@winner", info_text)
+        self.assertIn("ID 12345", info_text)
+
+    def test_admin_reply_is_copied_to_support_user_without_forward_marker(self):
+        app.set_support_active("12345", 12345, "winner", True)
+        app.save_support_message(
+            "12345",
+            "winner",
+            12345,
+            988,
+            "999",
+            654,
+            656,
+        )
+        admin_reply = SimpleNamespace(
+            chat_id=999,
+            message_id=657,
+            text="Мы получили ваш запрос.",
+            reply_text=AsyncMock(),
+            video=None,
+            document=None,
+            reply_to_message=SimpleNamespace(message_id=654),
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=999, username="admin"),
+            effective_chat=SimpleNamespace(id=999, type="private"),
+            effective_message=admin_reply,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(
+                copy_message=AsyncMock(
+                    return_value=SimpleNamespace(message_id=658)
+                )
+            )
+        )
+
+        asyncio.run(app.handle_support_message(update, context))
+
+        context.bot.copy_message.assert_awaited_once_with(
+            chat_id=12345,
+            from_chat_id=999,
+            message_id=657,
+        )
+        admin_reply.reply_text.assert_awaited_once_with(
+            "Ответ отправлен пользователю."
+        )
+
+    def test_support_rejects_reply_from_unconfigured_user(self):
+        app.set_support_active("12345", 12345, "winner", True)
+        app.save_support_message(
+            "12345",
+            "winner",
+            12345,
+            988,
+            "999",
+            654,
+            656,
+        )
+        admin_reply = SimpleNamespace(
+            chat_id=888,
+            message_id=657,
+            text="Чужой ответ",
+            reply_text=AsyncMock(),
+            video=None,
+            document=None,
+            reply_to_message=SimpleNamespace(message_id=654),
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=888, username=None),
+            effective_chat=SimpleNamespace(id=888, type="private"),
+            effective_message=admin_reply,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(copy_message=AsyncMock())
+        )
+
+        asyncio.run(app.handle_support_message(update, context))
+
+        context.bot.copy_message.assert_not_awaited()
+
     def test_missing_video_after_one_hour_notifies_admin(self):
         with app.db_connection() as connection:
             connection.execute(

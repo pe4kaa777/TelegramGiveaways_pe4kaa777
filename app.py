@@ -246,6 +246,46 @@ def init_db() -> None:
             ON proof_submissions (claim_id, status)
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS support_threads (
+                user_id TEXT PRIMARY KEY,
+                username TEXT,
+                chat_id TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS support_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                username TEXT,
+                source_chat_id TEXT NOT NULL,
+                source_message_id INTEGER NOT NULL,
+                admin_chat_id TEXT NOT NULL,
+                admin_message_id INTEGER NOT NULL,
+                admin_info_message_id INTEGER,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES support_threads(user_id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS support_messages_admin_reply_idx
+            ON support_messages (admin_chat_id, admin_message_id)
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS support_messages_info_reply_idx
+            ON support_messages (admin_chat_id, admin_info_message_id)
+            """
+        )
 
 
 def utc_now() -> datetime:
@@ -557,6 +597,224 @@ async def notify_moderators(bot, text: str) -> bool:
         else:
             sent = True
     return sent
+
+
+def set_support_active(
+    telegram_id: str,
+    chat_id: int,
+    username: Optional[str],
+    active: bool,
+) -> None:
+    now = utc_now().isoformat()
+    with db_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO support_threads
+                (user_id, username, chat_id, active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                chat_id = excluded.chat_id,
+                active = excluded.active,
+                updated_at = excluded.updated_at
+            """,
+            (
+                telegram_id,
+                username,
+                str(chat_id),
+                int(active),
+                now,
+                now,
+            ),
+        )
+
+
+def get_support_thread(telegram_id: str):
+    with db_connection() as connection:
+        return connection.execute(
+            "SELECT * FROM support_threads WHERE user_id = ?",
+            (telegram_id,),
+        ).fetchone()
+
+
+def save_support_message(
+    user_id: str,
+    username: Optional[str],
+    source_chat_id: int,
+    source_message_id: int,
+    admin_chat_id: str,
+    admin_message_id: int,
+    admin_info_message_id: Optional[int],
+) -> None:
+    with db_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO support_messages
+                (user_id, username, source_chat_id, source_message_id,
+                 admin_chat_id, admin_message_id, admin_info_message_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                username,
+                str(source_chat_id),
+                source_message_id,
+                admin_chat_id,
+                admin_message_id,
+                admin_info_message_id,
+                utc_now().isoformat(),
+            ),
+        )
+
+
+def find_support_reply(admin_chat_id: str, reply_message_id: int):
+    with db_connection() as connection:
+        return connection.execute(
+            """
+            SELECT *
+            FROM support_messages
+            WHERE admin_chat_id = ?
+              AND (admin_message_id = ? OR admin_info_message_id = ?)
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (admin_chat_id, reply_message_id, reply_message_id),
+        ).fetchone()
+
+
+async def handle_support_command(update, context) -> None:
+    telegram_user = update.effective_user
+    args = ""
+    if update.effective_message.text:
+        parts = update.effective_message.text.strip().split(maxsplit=1)
+        args = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text(
+            "Техподдержка доступна только в личном чате с ботом."
+        )
+        return
+
+    if args in ("off", "stop", "выкл", "стоп"):
+        set_support_active(
+            str(telegram_user.id),
+            update.effective_chat.id,
+            telegram_user.username,
+            False,
+        )
+        await update.effective_message.reply_text(
+            "Режим техподдержки выключен."
+        )
+        return
+
+    set_support_active(
+        str(telegram_user.id),
+        update.effective_chat.id,
+        telegram_user.username,
+        True,
+    )
+    await update.effective_message.reply_text(
+        "Режим техподдержки включён.\n"
+        "Отправляйте сюда текст, фото, видео, документы или другие сообщения — "
+        "они попадут администратору. Ответы администратор отправит вам этим же ботом.\n"
+        "Чтобы выключить: /support stop"
+    )
+
+
+async def handle_support_message(update, context) -> None:
+    from telegram.error import TelegramError
+
+    message = update.effective_message
+    if message is None or update.effective_chat is None:
+        return
+
+    telegram_user = update.effective_user
+    chat_id = str(update.effective_chat.id)
+
+    if str(telegram_user.id) in ADMIN_IDS:
+        reply = message.reply_to_message
+        if reply is not None:
+            support_message = find_support_reply(chat_id, reply.message_id)
+            if support_message is not None:
+                try:
+                    await context.bot.copy_message(
+                        chat_id=int(support_message["user_id"]),
+                        from_chat_id=message.chat_id,
+                        message_id=message.message_id,
+                    )
+                except TelegramError:
+                    logger.exception(
+                        "Could not send admin support reply to user %s",
+                        support_message["user_id"],
+                    )
+                    await message.reply_text(
+                        "Не удалось отправить ответ пользователю."
+                    )
+                else:
+                    await message.reply_text("Ответ отправлен пользователю.")
+                return
+        return
+
+    thread = get_support_thread(str(telegram_user.id))
+    if thread is None or not thread["active"]:
+        if message.video or (
+            message.document
+            and (message.document.mime_type or "").startswith("video/")
+        ):
+            await handle_video(update, context)
+        return
+
+    admin_ids = sorted(ADMIN_IDS)
+    if not admin_ids:
+        await message.reply_text(
+            "Техподдержка сейчас недоступна. Сообщите администратору."
+        )
+        return
+    admin_chat_id = admin_ids[0]
+
+    try:
+        forwarded = await context.bot.copy_message(
+            chat_id=int(admin_chat_id),
+            from_chat_id=message.chat_id,
+            message_id=message.message_id,
+        )
+    except TelegramError:
+        logger.exception(
+            "Could not forward support message from user %s",
+            telegram_user.id,
+        )
+        await message.reply_text(
+            "Не удалось передать сообщение техподдержке. Попробуйте ещё раз."
+        )
+        return
+
+    username = telegram_user.username
+    recipient = f"@{username}" if username else "без username"
+    try:
+        info_message = await context.bot.send_message(
+            chat_id=int(admin_chat_id),
+            text=(
+                f"Техподдержка: {recipient} (ID {telegram_user.id}). "
+                f"Ответьте на это сообщение или на сообщение выше."
+            ),
+            reply_to_message_id=forwarded.message_id,
+        )
+    except TelegramError:
+        logger.exception(
+            "Could not send support sender information to admin %s",
+            admin_chat_id,
+        )
+        info_message = None
+
+    save_support_message(
+        str(telegram_user.id),
+        username,
+        message.chat_id,
+        message.message_id,
+        admin_chat_id,
+        forwarded.message_id,
+        info_message.message_id if info_message is not None else None,
+    )
 
 
 def mark_prize_delivered(
@@ -1184,9 +1442,8 @@ async def lifespan(_: FastAPI):
         bot_application.add_handler(CommandHandler("start", handle_start))
         bot_application.add_handler(CommandHandler("admin", handle_admin))
         bot_application.add_handler(CommandHandler("id", show_id))
-        bot_application.add_handler(
-            MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video)
-        )
+        bot_application.add_handler(CommandHandler("support", handle_support_command))
+        bot_application.add_handler(MessageHandler(filters.ALL, handle_support_message))
         bot_application.add_handler(CallbackQueryHandler(handle_callback))
         bot_application.add_error_handler(log_telegram_error)
         await bot_application.initialize()
